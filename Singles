@@ -1,0 +1,100 @@
+import streamlit as st
+import yfinance as yf
+import pandas as pd
+from ta.momentum import RSIIndicator
+from ta.volatility import AverageTrueRange
+import plotly.graph_objects as go
+
+st.set_page_config(page_title="Forex Signal App", layout="centered")
+st.title("📈 Forex Signal App (RSI Crossover)")
+st.markdown("**Buy when RSI crosses above 30 after being below 30**")
+
+st.sidebar.header("Settings")
+pair = st.sidebar.text_input("Forex Pair", "EURUSD=X")
+rsi_period = st.sidebar.slider("RSI Period", 5, 21, 14)
+oversold = st.sidebar.slider("Oversold Level", 20, 40, 30)
+crossover_level = st.sidebar.slider("Crossover Level", 25, 45, 30)
+risk_reward = st.sidebar.slider("Risk/Reward Ratio (1:x)", 1, 5, 2)
+stop_pips = st.sidebar.number_input("Fixed Stop Loss (pips) if ATR not used", 10, 100, 20)
+use_atr = st.sidebar.checkbox("Use ATR for dynamic stop loss", True)
+atr_mult = st.sidebar.number_input("ATR Multiplier", 1.0, 3.0, 1.5, 0.1)
+
+@st.cache_data(ttl=60)
+def get_data(pair, period="2d", interval="5m"):
+    df = yf.download(pair, period=period, interval=interval, progress=False)
+    if df.empty:
+        return None
+    rsi = RSIIndicator(close=df['Close'], window=rsi_period)
+    df['RSI'] = rsi.rsi()
+    if use_atr:
+        atr = AverageTrueRange(high=df['High'], low=df['Low'], close=df['Close'], window=14)
+        df['ATR'] = atr.average_true_range()
+    return df
+
+def pip_value(symbol):
+    return 0.01 if 'JPY' in symbol else 0.0001
+
+def check_signal(df):
+    if df is None or len(df) < 3:
+        return None
+    rsi_prev = df['RSI'].iloc[-2]
+    rsi_curr = df['RSI'].iloc[-1]
+    price = df['Close'].iloc[-1]
+    if pd.isna(rsi_prev) or pd.isna(rsi_curr):
+        return None
+    if rsi_prev < oversold and rsi_curr >= crossover_level:
+        pip = pip_value(pair)
+        if use_atr and 'ATR' in df.columns and not pd.isna(df['ATR'].iloc[-1]):
+            atr = df['ATR'].iloc[-1]
+            stop_distance = atr * atr_mult
+            stop_pips_calc = round(stop_distance / pip)
+            sl_price = price - stop_distance
+        else:
+            stop_pips_calc = stop_pips
+            sl_price = price - (stop_pips * pip)
+        reward_pips = stop_pips_calc * risk_reward
+        tp_price = price + (reward_pips * pip)
+        return {
+            'entry': price,
+            'stop_loss': sl_price,
+            'take_profit': tp_price,
+            'stop_pips': stop_pips_calc,
+            'reward_pips': reward_pips,
+            'rsi_prev': rsi_prev,
+            'rsi_curr': rsi_curr
+        }
+    return None
+
+st.write(f"**Monitoring:** {pair.replace('=X', '')}")
+df = get_data(pair)
+if df is None:
+    st.error("No data. Check pair (e.g., EURUSD=X, XAUUSD=X).")
+else:
+    st.metric("Current Price", f"{df['Close'].iloc[-1]:.5f}")
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=df.index, y=df['Close'], mode='lines', name='Price'))
+    fig.update_layout(height=400)
+    st.plotly_chart(fig, use_container_width=True)
+    fig_rsi = go.Figure()
+    fig_rsi.add_trace(go.Scatter(x=df.index, y=df['RSI'], mode='lines', name='RSI'))
+    fig_rsi.add_hline(y=oversold, line_dash="dash", line_color="green", annotation_text=f"Oversold ({oversold})")
+    fig_rsi.add_hline(y=70, line_dash="dash", line_color="red", annotation_text="Overbought (70)")
+    fig_rsi.add_hline(y=crossover_level, line_dash="dot", line_color="blue", annotation_text=f"Crossover ({crossover_level})")
+    fig_rsi.update_layout(height=300)
+    st.plotly_chart(fig_rsi, use_container_width=True)
+    signal = check_signal(df)
+    if signal:
+        st.success("🔔 **BUY SIGNAL DETECTED!**")
+        col1, col2, col3 = st.columns(3)
+        col1.metric("Entry Price", f"{signal['entry']:.5f}")
+        col2.metric("Stop Loss", f"{signal['stop_loss']:.5f}", delta=f"{signal['stop_pips']} pips risk", delta_color="inverse")
+        col3.metric("Take Profit", f"{signal['take_profit']:.5f}", delta=f"{signal['reward_pips']} pips reward")
+        st.write(f"RSI: {signal['rsi_prev']:.1f} → {signal['rsi_curr']:.1f}")
+    else:
+        st.info("No signal yet. Waiting for RSI crossover.")
+    st.subheader("Recent RSI")
+    recent = df[['RSI']].tail(10).reset_index()
+    recent.columns = ['Time', 'RSI']
+    recent['Time'] = recent['Time'].dt.strftime('%H:%M')
+    st.dataframe(recent, use_container_width=True)
+st.caption("⚠️ Demo only – not financial advice.")
